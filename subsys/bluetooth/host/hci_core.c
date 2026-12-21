@@ -1373,8 +1373,16 @@ static void translate_addrs(bt_addr_le_t *peer_addr, bt_addr_le_t *id_addr,
 	if (bt_addr_le_is_resolved(&evt->peer_addr)) {
 		bt_addr_le_copy_resolved(id_addr, &evt->peer_addr);
 
-		bt_addr_copy(&peer_addr->a, &evt->peer_rpa);
-		peer_addr->type = BT_ADDR_LE_RANDOM;
+		if (bt_addr_eq(&evt->peer_rpa, BT_ADDR_ANY)) {
+			/* The controller reported a resolved address but no RPA. Use the
+			 * identity address, otherwise SMP (f5/f6) is fed an all-zero
+			 * random address and the DHKey check fails.
+			 */
+			bt_addr_le_copy(peer_addr, id_addr);
+		} else {
+			bt_addr_copy(&peer_addr->a, &evt->peer_rpa);
+			peer_addr->type = BT_ADDR_LE_RANDOM;
+		}
 	} else {
 		bt_addr_le_copy(id_addr, bt_lookup_id_addr(id, &evt->peer_addr));
 		bt_addr_le_copy(peer_addr, &evt->peer_addr);
