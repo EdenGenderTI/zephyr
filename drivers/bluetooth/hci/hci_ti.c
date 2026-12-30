@@ -10,6 +10,8 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/buf.h>
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/hci_types.h>
 #include <soc.h>
 #include <zephyr/init.h>
 #include <zephyr/device.h>
@@ -184,6 +186,49 @@ static bool is_hci_event_discardable(uint8 *pHciPkt)
 	return ret;
 }
 
+/**
+ * @brief Make a resolved peer address without an RPA look like an identity address.
+ *
+ * In an LE (Enhanced) Connection Complete event the controller may report a resolved
+ * peer address type (0x02/0x03) together with an all-zero Peer_RPA. The host would
+ * then use the zero RPA as the on-air peer address, so the SMP f5/f6 inputs are wrong
+ * and the second LE Secure Connections pairing fails with DHKey Check Failed.
+ * Report the identity address type (public/random) instead, so the host uses the
+ * identity address as the peer address.
+ *
+ * Both the v1 and v2 Enhanced Connection Complete events share this layout up to
+ * and including Peer_RPA.
+ */
+static void fixup_resolved_peer_without_rpa(uint8_t *pHciPkt, uint16_t pktLen)
+{
+	/* H4 type (1) + event header + subevent code (1) + parameters up to Peer_RPA */
+	const size_t params_off = 1 + sizeof(struct bt_hci_evt_hdr) + 1;
+	const size_t min_len = params_off +
+			       offsetof(struct bt_hci_evt_le_enh_conn_complete, peer_rpa) +
+			       sizeof(bt_addr_t);
+	struct bt_hci_evt_le_enh_conn_complete *evt;
+
+	if ((pHciPkt[1] != BT_HCI_EVT_LE_META_EVENT) || (pktLen < min_len)) {
+		return;
+	}
+
+	if ((pHciPkt[params_off - 1] != BT_HCI_EVT_LE_ENH_CONN_COMPLETE) &&
+	    (pHciPkt[params_off - 1] != BT_HCI_EVT_LE_ENH_CONN_COMPLETE_V2)) {
+		return;
+	}
+
+	evt = (struct bt_hci_evt_le_enh_conn_complete *)&pHciPkt[params_off];
+
+	if (((evt->peer_addr.type != BT_ADDR_LE_PUBLIC_ID) &&
+	     (evt->peer_addr.type != BT_ADDR_LE_RANDOM_ID)) ||
+	    !bt_addr_eq(&evt->peer_rpa, BT_ADDR_ANY)) {
+		return;
+	}
+
+	/* BT_ADDR_LE_PUBLIC_ID/RANDOM_ID (0x02/0x03) -> BT_ADDR_LE_PUBLIC/RANDOM (0x00/0x01) */
+	evt->peer_addr.type -= BT_ADDR_LE_PUBLIC_ID;
+}
+
 static int hci_driver_send(const struct device *dev, struct net_buf *buf)
 {
 	static bool first_entry = true;
@@ -334,6 +379,8 @@ struct net_buf *hci_evt_create(uint8 *pHciPkt, uint16 pktLen)
 
 	if (buf_type == BT_BUF_EVT) {
 		bool discardable_evt = is_hci_event_discardable(pHciPkt);
+
+		fixup_resolved_peer_without_rpa(pHciPkt, pktLen);
 
 		buf = bt_buf_get_evt(pHciPkt[1], discardable_evt, K_NO_WAIT);
 	} else {
